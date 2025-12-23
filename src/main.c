@@ -250,7 +250,6 @@ static int find_connection_index(struct bt_conn *conn);
 static void cleanup_connection(int conn_index);
 static int force_flash_write_partial_logs(int conn_index);
 static struct flash_params flash_state;
-static const struct device *flash_dev;
 static bool uart_tx_flag = false;
 static bool uart_start_frame_send = false;
 static bool scan_paused = false;
@@ -335,9 +334,9 @@ static void dbg_bt_conn_unref(struct bt_conn *conn, const char *file, int line) 
     }
 }
 
-// Override standard functions
-#define bt_conn_ref(c)    dbg_bt_conn_ref(c, __FILE__, __LINE__)
-#define bt_conn_unref(c)  dbg_bt_conn_unref(c, __FILE__, __LINE__)
+// NOTE: removed macro overrides that caused recursion:
+// #define bt_conn_ref(c)    dbg_bt_conn_ref(c, __FILE__, __LINE__)
+// #define bt_conn_unref(c)  dbg_bt_conn_unref(c, __FILE__, __LINE__)
 
 // Function to print current ref status
 static void print_ref_status(void) {
@@ -787,18 +786,15 @@ static bool is_connection_slot_available(void)
     return (active_connections < MAX_CONNECTIONS);
 }
 
+/* Implemented find_connection_index */
 static int find_connection_index(struct bt_conn *conn)
 {
     if (!conn) return -1;
-    
-    //k_mutex_lock(&conn_mutex, K_FOREVER);
-    /*for (int i = 0; i < MAX_CONNECTIONS; i++) {
+    for (int i = 0; i < MAX_CONNECTIONS; i++) {
         if (conn_pool[i] == conn) {
-          //  k_mutex_unlock(&conn_mutex);
             return i;
         }
-    }*/
-   // k_mutex_unlock(&conn_mutex);
+    }
     return -1;
 }
 
@@ -1322,143 +1318,102 @@ static void feed_watchdog(void)
 /* UART Response Handler */
 static void handle_uart_response(uint8_t data_byte)
 {
-    LOG_INF(" rx data : %02x",data_byte);
+    LOG_DBG("rx byte: %02x", data_byte);
     static uint8_t response_index = 0;
-    static uint8_t epoch_response_buffer[5] = {0};
-    
-    if (response_index < sizeof(epoch_response_buffer)) {
-        epoch_response_buffer[response_index++] = data_byte;
+    static uint8_t response_buf[5] = {0};
+
+    // Append incoming byte
+    if (response_index < sizeof(response_buf)) {
+        response_buf[response_index++] = data_byte;
+    } else {
+        // Shift left and append
+        memmove(response_buf, &response_buf[1], sizeof(response_buf) - 1);
+        response_buf[sizeof(response_buf) - 1] = data_byte;
     }
-    
-    if((epoch_response_buffer[0] == UART_DATASEND_ACK_BYTE_1) && (epoch_response_buffer[1] == UART_DATASEND_ACK_BYTE_2) && (epoch_response_buffer[2] == UART_DATASEND_ACK_BYTE_3) && (epoch_response_buffer[3] == UART_DATASEND_ACK))
-    {
-        // ACK
-        uart_datalogs_send_ack_flag = true;
-    }
-    else if((epoch_response_buffer[0] == UART_DATASEND_ACK_BYTE_1) && (epoch_response_buffer[1] == UART_DATASEND_ACK_BYTE_2) && (epoch_response_buffer[2] == UART_DATASEND_ACK_BYTE_3) && (epoch_response_buffer[3] == UART_DATASEND_NACK))
-    {
-        // NACK
-        uart_busy_flag = true;
-        
-    }
-    // Check if we've received complete epoch response (5 bytes: 0xA1 + 4-byte epoch)
-    else if (response_index >= 5) {
-        if (epoch_response_buffer[0] == 0xA1) {
-            // Extract epoch time from bytes 1-4
-            uint32_t received_epoch = (epoch_response_buffer[1] << 24) | 
-                                     (epoch_response_buffer[2] << 16) | 
-                                     (epoch_response_buffer[3] << 8) | 
-                                     epoch_response_buffer[4];
-            
-            LOG_INF("Received epoch time from STM32: %lu", received_epoch);
-            
-            // Set RTC from received epoch
-            set_rtc_from_epoch(received_epoch);
-            
-            uart_response_type = UART_RESPONSE_EPOCH_ACK;
+
+    // Check for ACK/NACK sequence (3 bytes header + 1 status byte)
+    if (response_index >= 4) {
+        if (response_buf[0] == UART_DATASEND_ACK_BYTE_1 &&
+            response_buf[1] == UART_DATASEND_ACK_BYTE_2 &&
+            response_buf[2] == UART_DATASEND_ACK_BYTE_3) {
+
+            if (response_buf[3] == UART_DATASEND_ACK) {
+                uart_datalogs_send_ack_flag = true;
+                response_index = 0;
+                return;
+            } else if (response_buf[3] == UART_DATASEND_NACK) {
+                uart_busy_flag = true;
+                response_index = 0;
+                return;
+            }
         }
-        else {
+    }
+
+    // Check for epoch response: 0xA1 followed by 4 bytes epoch
+    if (response_index >= 5) {
+        if (response_buf[0] == EPOCH_ACK) {
+            uint32_t received_epoch = ((uint32_t)response_buf[1] << 24) |
+                                      ((uint32_t)response_buf[2] << 16) |
+                                      ((uint32_t)response_buf[3] << 8) |
+                                      (uint32_t)response_buf[4];
+            LOG_INF("Received epoch time from STM32: %lu", received_epoch);
+            set_rtc_from_epoch(received_epoch);
+            uart_response_type = UART_RESPONSE_EPOCH_ACK;
+        } else {
             uart_response_type = UART_RESPONSE_GARBAGE;
-            LOG_INF("Invalid epoch response format");
+            LOG_WRN("Invalid epoch response header: 0x%02X", response_buf[0]);
             resume_scan();
         }
-        for(int i=0;i<5;i++){
-            LOG_INF("epoch_response_buffer[%d]: 0x%02X",i,epoch_response_buffer[i]);
+
+        for (int i = 0; i < 5; i++) {
+            LOG_DBG("response_buf[%d]: 0x%02X", i, response_buf[i]);
         }
-        
+
         uart_response_received = true;
-        LOG_INF("uart_response_received : %d",uart_response_received);
-        response_index = 0; // Reset for next response
+        response_index = 0;
     }
 }
 
 void chk_data_epoch_ack_flag_set()
 {
-    if((uart_repsonse_data_varify[0] == UART_DATASEND_ACK_BYTE_1) && (uart_repsonse_data_varify[1] == UART_DATASEND_ACK_BYTE_2) && (uart_repsonse_data_varify[2] == UART_DATASEND_ACK_BYTE_3) && (uart_repsonse_data_varify[3] == UART_DATASEND_ACK))
-    {
-        // ACK
-        uart_datalogs_send_ack_flag = true;
-    }
-    else if((uart_repsonse_data_varify[0] == UART_DATASEND_ACK_BYTE_1) && (uart_repsonse_data_varify[1] == UART_DATASEND_ACK_BYTE_2) && (uart_repsonse_data_varify[2] == UART_DATASEND_ACK_BYTE_3) && (uart_repsonse_data_varify[3] == UART_DATASEND_NACK))
-    {
-        // NACK
-        uart_busy_flag = true;
-        
-    }
-    // Check if we've received complete epoch response (5 bytes: 0xA1 + 4-byte epoch)
-    else if (uart_repsonse_data_varify[0] == 0xA1) {
-           // Stop epoch response timer.
-           uart_response_timer_stop();
-            // Extract epoch time from bytes 1-4
-            uint32_t received_epoch = (uart_repsonse_data_varify[1] << 24) | 
-                                     (uart_repsonse_data_varify[2] << 16) | 
-                                     (uart_repsonse_data_varify[3] << 8) | 
-                                     uart_repsonse_data_varify[4];
-            
-            LOG_INF("Received epoch time from STM32: %lu", received_epoch);
-            
-            // Set RTC from received epoch
-            set_rtc_from_epoch(received_epoch);
-            
-            uart_response_type = UART_RESPONSE_EPOCH_ACK;
-            check_uart_txdata_flag = true;
-        }
-        else {
-            LOG_INF("Invalid UART response format, resuming scan...");
-            set_uart_garbage_response_flag = true;
-            // resume_scan();  // Commented to resolve UART garbage RX data received issue, 
-           //need to test and debug for direct scan start condition added on flag basis
+    // This function previously contained truncated/invalid expressions.
+    // Re-implement to inspect uart_repsonse_data_varify buffer for known sequences.
+    // If an ACK/NACK pattern or epoch pattern is detected, set corresponding flags.
 
+    // Simple check for ACK/NACK (first 4 bytes)
+    if (uart_repsonse_data_varify[0] == UART_DATASEND_ACK_BYTE_1 &&
+        uart_repsonse_data_varify[1] == UART_DATASEND_ACK_BYTE_2 &&
+        uart_repsonse_data_varify[2] == UART_DATASEND_ACK_BYTE_3) {
+
+        if (uart_repsonse_data_varify[3] == UART_DATASEND_ACK) {
+            uart_datalogs_send_ack_flag = true;
+            return;
+        } else if (uart_repsonse_data_varify[3] == UART_DATASEND_NACK) {
+            uart_busy_flag = true;
+            return;
         }
-        
-       // uart_response_received = true;
-        
-        
     }
 
-/* Send UART Start Frame and Wait for Response */
-/*
-static int uart_send_start_frame(void)
-{
-    int err;
-    
-    LOG_INF("Sending start frame: 0x%02X 0x%02X", UART_START_FRAME_1, UART_START_FRAME_2);
-    
-    // Send start frame
-    uart_poll_out(uart_dev, UART_START_FRAME_1);
-    uart_poll_out(uart_dev, UART_START_FRAME_2);
-    
-    // Set expected response length for data ACK/NACK (4 bytes)
-    uart_expected_length = 4;
-    uart_response_received = false;
-    uart_response_type = UART_RESPONSE_NONE;
-    memset(uart_response_data, 0, sizeof(uart_response_data));
-    
-    // Wait for response with timeout
-    int64_t timeout = k_uptime_get() + 1000; // 1 second timeout
-    
-    while (k_uptime_get() < timeout && !uart_response_received) {
-        k_sleep(K_MSEC(10));
+    // Check for epoch response starting with 0xA1
+    if (uart_repsonse_data_varify[0] == EPOCH_ACK) {
+        // Stop epoch response timer.
+        uart_response_timer_stop();
+
+        uint32_t received_epoch = ((uint32_t)uart_repsonse_data_varify[1] << 24) |
+                                  ((uint32_t)uart_repsonse_data_varify[2] << 16) |
+                                  ((uint32_t)uart_repsonse_data_varify[3] << 8) |
+                                  (uint32_t)uart_repsonse_data_varify[4];
+
+        LOG_INF("Received epoch time from STM32: %lu", received_epoch);
+        set_rtc_from_epoch(received_epoch);
+
+        uart_response_type = UART_RESPONSE_EPOCH_ACK;
+        check_uart_txdata_flag = true;
+    } else {
+        LOG_DBG("Invalid UART response format, marking garbage and resuming scan");
+        set_uart_garbage_response_flag = true;
     }
-    
-    if (!uart_response_received) {
-        LOG_ERR("UART start frame timeout");
-        return -ETIMEDOUT;
-    }
-    
-    if (uart_response_type == UART_RESPONSE_DATA_ACK) {
-        LOG_INF("UART start frame ACK received");
-        return 0;
-    }
-    else if (uart_response_type == UART_RESPONSE_DATA_NACK) {
-        LOG_INF("UART start frame NACK received - STM32 busy");
-        return -EBUSY;
-    }
-    else {
-        LOG_ERR("UART start frame invalid response type: %d", uart_response_type);
-        return -EIO;
-    }
-}*/
+}
 
 /* Send UART Start Frame and Wait for Response */
 /* Modified version of your existing uart_send_start_frame function */
@@ -1970,6 +1925,7 @@ static int uart_send_stored_logs(void)
     LOG_INF("Allocated: %zu, Freed: %zu, Current: %zu", 
            total_allocated, total_freed, total_allocated - total_freed);*/
    
+   return 0;
 } 
 
 void erase_flash_pages()
@@ -2261,11 +2217,9 @@ LOG_INF(">>>>>>>>>>>>>>>>>>>>>>>>> STARTING FLASH WRITE: Connection %d, %d logs 
         }
 
         if (!write_success) {
-            LOG_ERR("Flash write failed after 3 retries for log %d at 0x%08X", 
-                   i, current_write_addr);
+            LOG_ERR("Flash write failed after 3 retries for log %d at 0x%08X", i, current_write_addr);
         } else {
-            LOG_INF("Successfully wrote log %d for connection %d at 0x%08X", 
-                   i, conn_index, current_write_addr);
+            LOG_INF("Successfully wrote log %d for connection %d at 0x%08X", i, conn_index, current_write_addr);
         }
 
         // Increment address for next log
@@ -2498,6 +2452,34 @@ static void process_complete_data_for_connection(int conn_index)
     memset(full_data[conn_index], 0, TOTAL_FRAMES * FRAME_SIZE);
 }
 
+/* Simple helper used by process_log_handler, previous code referenced process_complete_data */
+static void process_complete_data(uint8_t *data, size_t len)
+{
+    // Minimal safe implementation: validate header and store into connection 0 buffer.
+    if (!data || len == 0) {
+        return;
+    }
+
+    if (data[0] != CMP_VALID_DATA_BYTE) {
+        LOG_WRN("process_complete_data: invalid header 0x%02X", data[0]);
+        return;
+    }
+
+    if (current_log_index_ram[0] < LOGS_PER_WRITE) {
+        // Copy up to LOG_SIZE (truncate if necessary)
+        size_t copy_len = (len > LOG_SIZE) ? LOG_SIZE : len;
+        memcpy(log_buffer[0][current_log_index_ram[0]], data, copy_len);
+        current_log_index_ram[0]++;
+        LOG_INF("process_complete_data: stored log %d for connection 0", current_log_index_ram[0]);
+
+        if (current_log_index_ram[0] >= LOGS_PER_WRITE) {
+            flash_write_buffered_logs_for_connection(0);
+        }
+    } else {
+        LOG_WRN("process_complete_data: buffer full for connection 0");
+    }
+}
+
 void uart_send_buffer(uint8_t *buffer, size_t len) {
 
 	for (size_t i = 0; i < len; i++) {
@@ -2717,7 +2699,7 @@ void flash_init(void) {
 
 static void uart_cb_handler(const struct device *dev, struct uart_event *evt, void *user_data)
 {
-    /*LOG_INF("=== HEAP STATUS - UART EVENT %d START ===", evt->type);
+    /*LOG_INF("=== HEAP STATUS - UART EVENT %d START ===");
     LOG_INF("Allocated: %zu, Freed: %zu, Current: %zu", 
            total_allocated, total_freed, total_allocated - total_freed);*/
 
@@ -2801,7 +2783,7 @@ static void uart_cb_handler(const struct device *dev, struct uart_event *evt, vo
         break;
     }
 
-    /*LOG_INF("=== HEAP STATUS - UART EVENT %d END ===", evt->type);
+    /*LOG_INF("=== HEAP STATUS - UART EVENT %d END ===");
     LOG_INF("Allocated: %zu, Freed: %zu, Current: %zu", 
            total_allocated, total_freed, total_allocated - total_freed);*/
 }
